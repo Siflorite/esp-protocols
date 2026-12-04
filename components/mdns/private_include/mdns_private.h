@@ -113,6 +113,7 @@
 #define MDNS_TIMER_PERIOD_US        (CONFIG_MDNS_TIMER_PERIOD_MS*1000)
 
 #define MDNS_US_PER_SEC             1000000LL
+#define MDNS_PERCENTAGE             100
 
 #define queueToEnd(type, queue, item)       \
     if (!queue) {                           \
@@ -437,19 +438,31 @@ typedef enum {
 
 typedef uint8_t mdns_cache_record_mask_t;
 
+typedef enum {
+    MDNS_CACHE_REFRESH_80_PERCENT,
+    MDNS_CACHE_REFRESH_85_PERCENT,
+    MDNS_CACHE_REFRESH_90_PERCENT,
+    MDNS_CACHE_REFRESH_95_PERCENT,
+    MDNS_CACHE_REFRESH_EXPIRE,
+} mdns_cache_refresh_stage_t;
+
+typedef uint8_t mdns_cache_refresh_state_t;
+
 /**
  * @brief   mDNS cache expiry structure
  */
 typedef struct mdns_cache_expiry_s {
     bool queued;
     mdns_cache_record_mask_t record_mask;
+    mdns_cache_refresh_state_t refresh_state;
     struct mdns_cache_expiry_s *next;
 
     struct mdns_cache_entry_s *entry;
     struct mdns_service_cache_s *service;
     struct mdns_cache_addr_s *addr;
     struct mdns_cache_subtype_s *subtype;
-    int64_t expires_at_us;  /*!< record absolute expiration time in microseconds */
+    int64_t last_updated_at_us;  /*!< record last update time in microseconds */
+    int64_t next_action_us; /*!< next refresh or expiration time in microseconds */
 } mdns_cache_expiry_t;
 
 /**

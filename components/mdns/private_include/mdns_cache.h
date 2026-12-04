@@ -172,6 +172,13 @@ void mdns_priv_cache_remove_expired_records(int64_t now_us);
 void mdns_priv_cache_trim_unsubscribed_records(int64_t now_us);
 
 /**
+ * @brief Send refresh queries for subscribed records reaching 80/85/90/95% of TTL.
+ *
+ * @param now_us The current time in microseconds from esp_timer_get_time().
+ */
+void mdns_priv_cache_refresh_records(int64_t now_us);
+
+/**
  * @brief Clear all cache entries.
  */
 void mdns_priv_cache_clear(void);

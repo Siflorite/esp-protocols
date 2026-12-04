@@ -8,13 +8,19 @@
 #include <strings.h>
 #include "esp_check.h"
 #include "esp_log.h"
+#include "esp_random.h"
 #include "mdns_browser.h"
 #include "mdns_cache.h"
 #include "mdns_mem_caps.h"
+#include "mdns_netif.h"
 #include "mdns_querier.h"
 #include "mdns_utils.h"
 
 #define MDNS_CACHE_UNSUBSCRIBED_GRACE_SEC 300 // Maximum lifetime of cache records without consumers
+#define MDNS_CACHE_REQUERY_TTL_JITTER_PERCENTAGE 2
+#define MDNS_CACHE_REQUERY_MIN_TTL_PERCENTAGE 80
+#define MDNS_CACHE_REQUERY_TTL_STEP_PERCENTAGE 5
+#define MDNS_CACHE_REQUERY_MIN_INTERVAL_US (1LL * MDNS_US_PER_SEC)
 
 static const char *TAG = "mdns_cache";
 
@@ -22,9 +28,103 @@ static mdns_cache_entry_t *s_cache;
 static mdns_cache_expiry_t *s_expiry;
 static bool s_sync_pending;
 
-static inline int64_t calc_expiration_time_us(uint32_t ttl)
+static uint32_t expiry_get_ttl(const mdns_cache_expiry_t *node)
 {
-    return esp_timer_get_time() + (int64_t)ttl * MDNS_US_PER_SEC;
+    if (!node) {
+        return 0;
+    }
+    switch (node->record_mask) {
+    case MDNS_CACHE_RECORD_PTR:
+        return node->service ? node->service->ptr_ttl : 0;
+    case MDNS_CACHE_RECORD_SUBTYPE:
+        return node->subtype ? node->subtype->ttl : 0;
+    case MDNS_CACHE_RECORD_SRV:
+        return node->service ? node->service->srv_ttl : 0;
+    case MDNS_CACHE_RECORD_TXT:
+        return node->service ? node->service->txt_ttl : 0;
+    case MDNS_CACHE_RECORD_ADDR:
+        return node->addr ? node->addr->ttl : 0;
+    default:
+        return 0;
+    }
+}
+
+/**
+ * @brief Insert expiry node `node` into the linked list `*head` by `next_action_us`
+ */
+static void expiry_insert_into_sorted_list(mdns_cache_expiry_t **head, mdns_cache_expiry_t *node)
+{
+    mdns_cache_expiry_t **link = head;
+    while (*link && (*link)->next_action_us <= node->next_action_us) {
+        link = &(*link)->next;
+    }
+    node->next = *link;
+    *link = node;
+}
+
+/**
+ * @brief Merge a sorted expiry node list into `s_expiry`
+ */
+static void expiry_merge_sorted_list(mdns_cache_expiry_t *head)
+{
+    mdns_cache_expiry_t **link = &s_expiry;
+    mdns_cache_expiry_t *it = head;
+
+    while (it && *link) {
+        if (it->next_action_us < (*link)->next_action_us) {
+            mdns_cache_expiry_t *it_next = it->next;
+            it->next = *link;
+            *link = it;
+            link = &it->next;
+            it = it_next;
+        } else {
+            link = &(*link)->next;
+        }
+    }
+    if (it) {
+        *link = it;
+    }
+}
+
+/**
+ * @brief Switch expiry node to `new_stage` and re-calculate `next_action_us`.
+ *        Only called on valid cache update (`expiry_schedule()`),
+ *        or cache natrual expiring process (`mdns_priv_cache_refresh_records()`).
+ */
+static void expiry_set_next_stage(mdns_cache_expiry_t *node, uint32_t ttl, mdns_cache_refresh_stage_t new_stage, int64_t now_us)
+{
+    const int64_t expire_at_us = node->last_updated_at_us + (int64_t)ttl * MDNS_US_PER_SEC;
+    // natural expiration of a cache node with consumer
+    if (new_stage == MDNS_CACHE_REFRESH_EXPIRE) {
+        node->refresh_state = (mdns_cache_refresh_state_t)new_stage;
+        node->next_action_us = expire_at_us;
+        return;
+    }
+
+    const uint64_t earlist_query_us = now_us + MDNS_CACHE_REQUERY_MIN_INTERVAL_US;
+    // jitter range is [0, 2% * TTL]
+    const uint64_t jitter_range_us = (uint64_t)ttl * MDNS_US_PER_SEC * MDNS_CACHE_REQUERY_TTL_JITTER_PERCENTAGE / MDNS_PERCENTAGE;
+    const uint64_t rand_val = ((uint64_t)esp_random() << 32) | (uint64_t)esp_random();
+    const int64_t jitter_us = (int64_t)(rand_val % jitter_range_us);
+
+    // Enter the minimum stage that earlist_query_us <= action_us < expire_at_us, or enter MDNS_CACHE_REFRESH_EXPIRE if not satisfied.
+    for (mdns_cache_refresh_stage_t stage = new_stage; stage < MDNS_CACHE_REFRESH_EXPIRE; stage++) {
+        const int64_t elapsed_percent = MDNS_CACHE_REQUERY_MIN_TTL_PERCENTAGE + MDNS_CACHE_REQUERY_TTL_STEP_PERCENTAGE * (int64_t)stage;
+        const int64_t elapsed_us = (int64_t)ttl * elapsed_percent * (MDNS_US_PER_SEC / MDNS_PERCENTAGE);
+        const int64_t action_us = node->last_updated_at_us + elapsed_us + jitter_us;
+
+        if (action_us >= expire_at_us) {
+            break;
+        }
+        if (action_us >= earlist_query_us) {
+            node->refresh_state = (mdns_cache_refresh_state_t)stage;
+            node->next_action_us = action_us;
+            return;
+        }
+    }
+
+    node->refresh_state = MDNS_CACHE_REFRESH_EXPIRE;
+    node->next_action_us = expire_at_us;
 }
 
 /**
@@ -46,13 +146,18 @@ static bool expiry_new(mdns_cache_record_type_t type, mdns_cache_entry_t *entry,
     node->addr = addr;
     node->subtype = subtype;
     node->record_mask = (mdns_cache_record_mask_t)type;
+    node->refresh_state = MDNS_CACHE_REFRESH_80_PERCENT;
     node->queued = false;
-    node->expires_at_us = INT64_MAX;
+    node->last_updated_at_us = INT64_MAX;
+    node->next_action_us = INT64_MAX;
     node->next = s_expiry;
     s_expiry = node;
     return true;
 }
 
+/**
+ * @brief schedule expiry node on receiving response
+ */
 static void expiry_schedule(mdns_cache_record_mask_t record_mask, mdns_cache_entry_t *entry,
                             mdns_service_cache_t *service, mdns_cache_addr_t *addr, mdns_cache_subtype_t *subtype)
 {
@@ -63,7 +168,6 @@ static void expiry_schedule(mdns_cache_record_mask_t record_mask, mdns_cache_ent
 
     mdns_cache_expiry_t **link = &s_expiry;
     mdns_cache_expiry_t *node = NULL;
-    uint32_t ttl = 0;
 
     while (*link) {
         mdns_cache_expiry_t *it = *link;
@@ -82,36 +186,25 @@ static void expiry_schedule(mdns_cache_record_mask_t record_mask, mdns_cache_ent
         return;
     }
 
-    switch (record_mask) {
-    case MDNS_CACHE_RECORD_PTR:
-        ttl = service->ptr_ttl;
-        break;
-    case MDNS_CACHE_RECORD_SRV:
-        ttl = service->srv_ttl;
-        break;
-    case MDNS_CACHE_RECORD_TXT:
-        ttl = service->txt_ttl;
-        break;
-    case MDNS_CACHE_RECORD_ADDR:
-        ttl = addr->ttl;
-        break;
-    case MDNS_CACHE_RECORD_SUBTYPE:
-        ttl = subtype->ttl;
-        break;
-    default:
-        mdns_mem_free(node);
-        return;
+    const uint32_t ttl = expiry_get_ttl(node);
+    const int64_t prev_action_us = node->next_action_us;
+    if (ttl == 0) {
+        node->refresh_state = MDNS_CACHE_REFRESH_EXPIRE;
+        node->last_updated_at_us = 0;
+        node->next_action_us = 0;
+    } else {
+        const int64_t now_us = esp_timer_get_time();
+        node->last_updated_at_us = now_us;
+        expiry_set_next_stage(node, ttl, MDNS_CACHE_REFRESH_80_PERCENT, now_us);
     }
 
-    // If expiration time is extended, we can start the traverse from current node; otherwise start from the beginning.
-    const int64_t new_expiration_time_us = ttl == 0 ? 0 : calc_expiration_time_us(ttl);
-    const bool extended = new_expiration_time_us > node->expires_at_us && node->queued;
-    node->expires_at_us = new_expiration_time_us;
+    // If next action time is extended, we can start the traverse from current node; otherwise start from the beginning.
+    const bool extended = node->next_action_us > prev_action_us && node->queued;
     if (!extended) {
         link = &s_expiry;
     }
 
-    while (*link && (*link)->expires_at_us < new_expiration_time_us) {
+    while (*link && (*link)->next_action_us < node->next_action_us) {
         link = &(*link)->next;
     }
     node->next = *link;
@@ -1027,18 +1120,24 @@ mdns_cache_update_result_t mdns_priv_cache_update_existing_addr(const esp_netif_
 
 void mdns_priv_cache_remove_expired_records(int64_t now_us)
 {
-    if (!s_expiry || s_expiry->expires_at_us > now_us) {
+    if (!s_expiry || s_expiry->next_action_us > now_us) {
         return;
     }
 
-    while (s_expiry && s_expiry->expires_at_us <= now_us) {
-        mdns_cache_expiry_t *node = s_expiry;
+    mdns_cache_expiry_t **link = &s_expiry;
+    while (*link && (*link)->next_action_us <= now_us) {
+        mdns_cache_expiry_t *node = *link;
+        if (node->refresh_state != MDNS_CACHE_REFRESH_EXPIRE) {
+            link = &node->next;
+            continue;
+        }
+        *link = node->next;
+
         mdns_cache_addr_t *addr = node->addr;
         mdns_cache_subtype_t *subtype = node->subtype;
         mdns_cache_entry_t *entry = node->entry;
         mdns_service_cache_t *service = node->service;
         mdns_cache_record_mask_t record = node->record_mask;
-        s_expiry = s_expiry->next;
 
         switch (record) {
         case MDNS_CACHE_RECORD_PTR:
@@ -1114,6 +1213,9 @@ void mdns_priv_cache_remove_expired_records(int64_t now_us)
             service_cache_mark_sync_out(service, MDNS_CACHE_UPDATED, record);
         }
         mdns_mem_free(node);
+
+        // In case user removed browse item in callback and some cache are set to `MDNS_CACHE_REFRESH_EXPIRE`
+        link = &s_expiry;
     }
 }
 
@@ -1121,30 +1223,76 @@ void mdns_priv_cache_trim_unsubscribed_records(int64_t now_us)
 {
     const int64_t deadline = now_us + (int64_t)MDNS_CACHE_UNSUBSCRIBED_GRACE_SEC * MDNS_US_PER_SEC;
     mdns_cache_expiry_t **link = &s_expiry;
+    mdns_cache_expiry_t *reinsert_list_head = NULL;
+    mdns_cache_expiry_t *reinsert_list_tail = NULL;
 
-    while (*link && (*link)->expires_at_us <= deadline) {
-        link = &(*link)->next;
-    }
-    mdns_cache_expiry_t **insert_link = link;
-
-    // Only scans through nodes with expiry time > deadline
-    // If record has no consumers, move expiry node to insert_link
     while (*link) {
         mdns_cache_expiry_t *node = *link;
-        if (cache_record_has_consumer(node)) {
+        if ((node->refresh_state == MDNS_CACHE_REFRESH_EXPIRE && node->next_action_us <= deadline) || cache_record_has_consumer(node)) {
             link = &node->next;
             continue;
         }
-
         *link = node->next;
-        node->expires_at_us = deadline;
-        node->next = *insert_link;
-        *insert_link = node;
-        if (link == insert_link) {
-            // In case first *link has no consumers, causing link never moves and infinite loop
-            link = &node->next;
+
+        const int64_t original_expire_at_us = node->last_updated_at_us + (int64_t)expiry_get_ttl(node) * MDNS_US_PER_SEC;
+        node->refresh_state = MDNS_CACHE_REFRESH_EXPIRE;
+        node->next = NULL;
+
+        if (!reinsert_list_head) {
+            node->next_action_us = original_expire_at_us < deadline ? original_expire_at_us : deadline;
+            reinsert_list_head = node;
+            reinsert_list_tail = node;
+            continue;
+        }
+
+        if (original_expire_at_us < deadline) {
+            node->next_action_us = original_expire_at_us;
+            expiry_insert_into_sorted_list(&reinsert_list_head, node);
+            if (!node->next) {
+                reinsert_list_tail = node;
+            }
+        } else {
+            node->next_action_us = deadline;
+            reinsert_list_tail->next = node;
+            reinsert_list_tail = node;
         }
     }
+
+    expiry_merge_sorted_list(reinsert_list_head);
+}
+
+void mdns_priv_cache_refresh_records(int64_t now_us)
+{
+    if (!s_expiry || s_expiry->next_action_us > now_us) {
+        return;
+    }
+
+    mdns_cache_expiry_t **link = &s_expiry;
+    mdns_cache_expiry_t *reinsert_list_head = NULL;
+
+    while (*link && (*link)->next_action_us <= now_us) {
+        mdns_cache_expiry_t *node = *link;
+        mdns_cache_addr_t *addr = node->addr;
+        mdns_cache_subtype_t *subtype = node->subtype;
+        mdns_cache_entry_t *entry = node->entry;
+        mdns_service_cache_t *service = node->service;
+        mdns_cache_record_mask_t record = node->record_mask;
+
+        if (node->refresh_state == MDNS_CACHE_REFRESH_EXPIRE) {
+            link = &node->next;
+            continue;
+        }
+        *link = node->next;
+
+        // Generate question packet and eliminate duplicates
+
+        const uint32_t ttl = expiry_get_ttl(node);
+        expiry_set_next_stage(node, ttl, node->refresh_state + 1, now_us);
+        expiry_insert_into_sorted_list(&reinsert_list_head, node);
+    }
+    expiry_merge_sorted_list(reinsert_list_head);
+
+    // Send questions
 }
 
 void mdns_priv_cache_clear(void)
